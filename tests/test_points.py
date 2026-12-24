@@ -1,8 +1,10 @@
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import InterfaceError
+from sqlalchemy.ext.asyncio import AsyncSessionTransaction
 
 from pzsd_bot.cogs.points.points import EVERYONE_KEYWORD, Points
 from pzsd_bot.db import Session
@@ -351,3 +353,67 @@ async def test_excessive_point_violation(
 
     points_cog.bestow_points.assert_not_called()
     mock_message.add_reaction.assert_called_once_with(Emoji.nopers)
+
+
+def make_interface_error() -> InterfaceError:
+    return InterfaceError("SELECT 1", {}, RuntimeError("connection is closed"))
+
+
+@pytest.mark.asyncio
+async def test_interface_error_during_point_transaction_reacts_with_cross_mark(
+    seed_users: None,
+    mock_bot: MagicMock,
+) -> None:
+    """Test that a database interface error leaves an error reaction instead of no reaction at all."""
+    points_cog = Points(mock_bot)
+
+    mock_message = MagicMock(spec=discord.Message)
+    mock_message.id = 123
+    mock_message.author = MagicMock(id=1)  # bestower discord_snowflake
+    mock_message.content = "1 point to recipient"
+
+    points_cog.bestow_points = AsyncMock(side_effect=make_interface_error())
+
+    await points_cog.on_message(mock_message)
+
+    points_cog.bestow_points.assert_called_once()
+    mock_message.add_reaction.assert_called_once_with(Emoji.cross_mark)
+
+
+@pytest.mark.asyncio
+async def test_point_transaction_retries_after_interface_error(
+    seed_users: None,
+    mock_bot: MagicMock,
+) -> None:
+    """Test that a failed connection is replaced and the point transaction still goes through."""
+    points_cog = Points(mock_bot)
+
+    mock_message = MagicMock(spec=discord.Message)
+    mock_message.id = 123
+    mock_message.author = MagicMock(id=1)  # bestower discord_snowflake
+    mock_message.content = "1 point to recipient"
+
+    real_begin = Session.begin
+    calls = 0
+
+    def flaky_begin() -> AsyncSessionTransaction:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise make_interface_error()
+        return real_begin()
+
+    with patch.object(Session, "begin", side_effect=flaky_begin):
+        await points_cog.on_message(mock_message)
+
+    assert calls > 1
+    mock_message.add_reaction.assert_called_once_with(Emoji.check_mark)
+
+    async with Session.begin() as session:
+        result = await session.execute(select(ledger))
+        rows = result.fetchall()
+
+    assert len(rows) == 1
+    assert rows[0].bestower == "1"
+    assert rows[0].recipient == "2"
+    assert rows[0].points == 1

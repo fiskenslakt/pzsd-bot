@@ -7,9 +7,10 @@ from discord import Bot, Message
 from discord.ext.commands import Cog
 from sqlalchemy import insert, select, text
 from sqlalchemy.engine import Row
+from sqlalchemy.exc import InterfaceError
 from sqlalchemy.sql.elements import BinaryExpression
 
-from pzsd_bot.db import Session
+from pzsd_bot.db import Session, with_interface_error_retry
 from pzsd_bot.model import ledger, pzsd_user
 from pzsd_bot.settings import (
     POINT_MAX_VALUE,
@@ -33,29 +34,34 @@ class Points(Cog):
 
     @staticmethod
     async def bestow_points(bestower: Row, recipient: Row, point_amount: int, is_to_everyone: bool) -> None:
-        async with Session.begin() as session:
-            if is_to_everyone:
-                users = select(
-                    text(f"'{bestower.id}'"),
-                    pzsd_user.c.id,
-                    text(str(point_amount)),
-                ).where(
-                    (pzsd_user.c.is_active == True)
-                    & (pzsd_user.c.id != bestower.id)
-                    & (pzsd_user.c.discord_snowflake != None)
-                    & (pzsd_user.c.point_giver == True)
-                )
-                result = await session.execute(insert(ledger).from_select(["bestower", "recipient", "points"], users))
-                logger.info("Added %s point transactions to ledger", result.rowcount)
-            else:
-                await session.execute(
-                    insert(ledger).values(
-                        bestower=bestower.id,
-                        recipient=recipient.id,
-                        points=point_amount,
+        async def bestow() -> None:
+            async with Session.begin() as session:
+                if is_to_everyone:
+                    users = select(
+                        text(f"'{bestower.id}'"),
+                        pzsd_user.c.id,
+                        text(str(point_amount)),
+                    ).where(
+                        (pzsd_user.c.is_active == True)
+                        & (pzsd_user.c.id != bestower.id)
+                        & (pzsd_user.c.discord_snowflake != None)
+                        & (pzsd_user.c.point_giver == True)
                     )
-                )
-                logger.info("Added point transaction to ledger")
+                    result = await session.execute(
+                        insert(ledger).from_select(["bestower", "recipient", "points"], users)
+                    )
+                    logger.info("Added %s point transactions to ledger", result.rowcount)
+                else:
+                    await session.execute(
+                        insert(ledger).values(
+                            bestower=bestower.id,
+                            recipient=recipient.id,
+                            points=point_amount,
+                        )
+                    )
+                    logger.info("Added point transaction to ledger")
+
+        await with_interface_error_retry(bestow)
 
     async def get_transaction_info(self, message: Message) -> tuple[str | None, str | None, int | None]:
         recipient_id = recipient_name = point_amount = None
@@ -82,12 +88,15 @@ class Points(Cog):
     async def get_bestower(message: Message) -> tuple[Row | None, bool]:
         bestower_is_valid = True
 
-        async with Session.begin() as session:
-            result = await session.execute(
-                select(pzsd_user).where(pzsd_user.c.discord_snowflake == str(message.author.id))
-            )
+        async def fetch_bestower() -> Row | None:
+            async with Session.begin() as session:
+                result = await session.execute(
+                    select(pzsd_user).where(pzsd_user.c.discord_snowflake == str(message.author.id))
+                )
 
-            bestower = result.one_or_none()
+                return result.one_or_none()
+
+        bestower = await with_interface_error_retry(fetch_bestower)
 
         if bestower is None:
             logger.info(
@@ -122,9 +131,13 @@ class Points(Cog):
         condition: BinaryExpression,
     ) -> tuple[Row | None, bool]:
         recipient_is_valid = True
-        async with Session.begin() as session:
-            result = await session.execute(select(pzsd_user).where(condition))
-            recipient = result.one_or_none()
+
+        async def fetch_recipient() -> Row | None:
+            async with Session.begin() as session:
+                result = await session.execute(select(pzsd_user).where(condition))
+                return result.one_or_none()
+
+        recipient = await with_interface_error_retry(fetch_recipient)
 
         if recipient is None:
             logger.info(
@@ -154,6 +167,23 @@ class Points(Cog):
         if point_amount is None:
             return
 
+        try:
+            await self.process_point_transaction(message, recipient_id, recipient_name, point_amount)
+        except InterfaceError:
+            logger.warning(
+                "Database interface error while processing point transaction for message %s",
+                message.id,
+                exc_info=True,
+            )
+            await message.add_reaction(Emoji.cross_mark)
+
+    async def process_point_transaction(
+        self,
+        message: Message,
+        recipient_id: str | None,
+        recipient_name: str | None,
+        point_amount: int,
+    ) -> None:
         bestower, bestower_is_valid = await self.get_bestower(message)
 
         pretty_point_amount = format(point_amount, ",")
